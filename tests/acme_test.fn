@@ -218,6 +218,16 @@ test "keys sign in the way that authorities know" {
     expect(isTaken(.P384) && !isTaken(.P521))
 }
 
+test "waits are seconds or dates" {
+    const now = "Sat, 26 Dec 2026 10:32:31 GMT"
+    expect(secondsUntil("7", now) == 7)
+    expect(secondsUntil("Sat, 26 Dec 2026 10:33:36 GMT", now) == 65)
+    expect(secondsUntil("Sat, 26 Dec 2026 10:32:31 GMT", now) == 1)
+    expect(secondsUntil("Sat, 26 Dec 2026 10:32:30 GMT", now) == 0)
+    expect(secondsUntil("Sat, 26 Dec 2026 10:33:36 GMT", "") == 0)
+    expect(secondsUntil("soon", now) == 0)
+}
+
 test "an outside account is tied to the key" {
     var config = At("https://a/directory")
     config.OutsideID = "kid-1"

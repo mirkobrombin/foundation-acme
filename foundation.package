@@ -1,11 +1,12 @@
 format foundation.package/v1
 name acme
-version 0.1.0
+version 0.1.1
 language 2
 fcs strict
 source src
 test_source tests
 dependency basex ^0.1.0 registry foundation
+dependency datetime ^0.1.0 registry foundation
 dependency fetch ^0.1.0 registry foundation
 dependency ip ^0.1.0 registry foundation
 dependency jose ^0.1.0 registry foundation

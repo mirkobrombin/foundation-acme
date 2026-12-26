@@ -1,5 +1,6 @@
 package acme
 
+import datetime
 import fetch
 import jsontree
 import octets
@@ -147,13 +148,29 @@ fn headerOf(response fetch.Response, name String) String {
     value
 }
 
-// Reads how long to wait. A date in place of seconds is rare, and a minute is
-// a good guess for it.
 fn waitIn(response fetch.Response) u64 {
     const words = headerOf(response, "retry-after")
     if words == "" return 0
+    secondsUntil(words, headerOf(response, "date"))
+}
+
+// Reads how long to wait, which is given as seconds or as a date. The date of
+// the answer tells what the authority takes for now, so that a wrong clock on
+// this machine does no harm.
+fn secondsUntil(words String, now String) u64 {
     const seconds = parse.U64(words) else {
-        return 60
+        const then = datetime.ParseHTTP(words) else {
+            return 0
+        }
+        const start = datetime.ParseHTTP(now) else {
+            return 0
+        }
+        const left = u64.From(then.Unix - start.Unix) else {
+            return 0
+        }
+        // The place where it is zero means that nothing was told.
+        if left == 0 return 1
+        return left
     }
     seconds
 }
