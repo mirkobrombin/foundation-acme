@@ -1,0 +1,293 @@
+package acme
+
+import basex
+import ip
+import jsontree
+import octets
+import sha2
+import std.concurrent
+import std.text
+import vec
+
+// Tells where something stands.
+enum Status {
+    // Something has to be shown first.
+    Pending
+    // The authority looks at it.
+    Processing
+    // All is shown, and the certificate can be asked for.
+    Ready
+    // It is done.
+    Valid
+    // It failed, or is no longer good.
+    Invalid
+}
+
+fn statusOf(word String) Status {
+    if word == "pending" return .Pending
+    if word == "processing" return .Processing
+    if word == "ready" return .Ready
+    if word == "valid" return .Valid
+    .Invalid
+}
+
+fn copyStatus(from Status) Status {
+    match from {
+        Pending: .Pending
+        Processing: .Processing
+        Ready: .Ready
+        Valid: .Valid
+        Invalid: .Invalid
+    }
+}
+
+fn isOver(from Status) bool {
+    match from {
+        Valid: true
+        Invalid: true
+        _: false
+    }
+}
+
+fn isValid(from Status) bool {
+    match from {
+        Valid: true
+        _: false
+    }
+}
+
+fn isReady(from Status) bool {
+    match from {
+        Ready: true
+        _: false
+    }
+}
+
+// Tells how to show that a host is one's own.
+enum Way {
+    // A file on the web server of the host, on port 80. This does not work for
+    // names such as `*.example.org`.
+    Web
+    // A record of the name service.
+    Name
+}
+
+fn wayName(way Way) String {
+    match way {
+        Web: "http-01"
+        Name: "dns-01"
+    }
+}
+
+// What to show for one host.
+@concurrent.Transferable()
+struct Proof {
+    // Holds the name or the address of the host, without `*.` at the start.
+    Host String
+    // Tells whether it is already shown, from an earlier time.
+    IsDone bool
+    // Holds the path that the web server has to answer, such as
+    // `/.well-known/acme-challenge/x`, or nothing when this way is not open.
+    Path String
+    // Holds what the web server has to answer there, and nothing else.
+    Content String
+    // Holds the name of the record, such as `_acme-challenge.example.org`, or
+    // nothing when this way is not open.
+    Record String
+    // Holds the text of the record, which is of the kind `TXT`. Two proofs may
+    // want two texts under the same name.
+    Text String
+    address String
+    web String
+    name String
+
+    // Returns another one with the same contents.
+    fn Copy(self) Proof {
+        Proof {
+            Host = text.Copy(self.Host)
+            IsDone = self.IsDone
+            Path = text.Copy(self.Path)
+            Content = text.Copy(self.Content)
+            Record = text.Copy(self.Record)
+            Text = text.Copy(self.Text)
+            address = text.Copy(self.address)
+            web = text.Copy(self.web)
+            name = text.Copy(self.name)
+        }
+    }
+
+    fn placeOf(self, way Way) String {
+        match way {
+            Web: text.Copy(self.web)
+            Name: text.Copy(self.name)
+        }
+    }
+}
+
+// A certificate that was ordered.
+@concurrent.Transferable()
+struct Order {
+    // Holds the address of the order.
+    Address String
+    // Tells where it stands.
+    Status Status
+    // Holds the hosts, as they were asked for.
+    Hosts vec.Vec<String>
+    // Holds what to show for each host.
+    Proofs vec.Vec<Proof>
+    places vec.Vec<String>
+    finish String
+    certificate String
+    fault Option<Problem>
+}
+
+fn payloadFor(hosts vec.Vec<String>) String {
+    var out = jsontree.NewWriter()
+    out.StartMap()
+    out.Key("identifiers")
+    out.StartList()
+    hosts.Each(fn(at usize, host String) void capture(&out) {
+        const isAddress = ip.Parse(host).IsSome()
+        out.StartMap()
+        put(&out, "type", "ip" if isAddress else "dns")
+        put(&out, "value", host)
+        out.End()
+    })
+    out.End()
+    out.End()
+    finished(&out)
+}
+
+fn orderIn(from jsontree.Document, address String) Order {
+    const root = from.Root()
+    var hosts = vec.New<String>()
+    const names = from.Field(root, "identifiers")
+    match names {
+        Some(list): from.Each(list, fn(one jsontree.Node) void capture(
+                &hosts,
+                from
+            ) {
+                hosts.Push(stringAt(from, one, "value"))
+            })
+        None: {}
+    }
+    Order {
+        Address = text.Copy(address)
+        Status = statusOf(stringAt(from, root, "status"))
+        Hosts = hosts
+        Proofs = vec.New<Proof>()
+        places = stringsAt(from, "authorizations")
+        finish = stringAt(from, root, "finalize")
+        certificate = stringAt(from, root, "certificate")
+        fault = faultIn(from, root)
+    }
+}
+
+fn stringsAt(from jsontree.Document, name String) vec.Vec<String> {
+    var out = vec.New<String>()
+    const list = from.Field(from.Root(), name) else {
+        return out
+    }
+    from.Each(list, fn(one jsontree.Node) void capture(&out, from) {
+        const words = from.AsString(one) else {
+            return
+        }
+        out.Push($words)
+    })
+    out
+}
+
+fn faultIn(
+    from jsontree.Document,
+    node jsontree.Node
+) Option<Problem> {
+    const field = from.Field(node, "error") else {
+        return .None
+    }
+    .Some(problemIn(from, field))
+}
+
+// Reads what an authority wants to see for a host.
+fn proofIn(
+    from jsontree.Document,
+    address String,
+    signer signer
+) Option<Proof> {
+    const host = from.String("identifier.value") else {
+        return .None
+    }
+    var out = Proof {
+        Host = host
+        IsDone = stringAt(from, from.Root(), "status") == "valid"
+        Path = ""
+        Content = ""
+        Record = ""
+        Text = ""
+        address = text.Copy(address)
+        web = ""
+        name = ""
+    }
+    const list = from.Field(from.Root(), "challenges") else {
+        return .Some(out)
+    }
+    from.Each(list, fn(one jsontree.Node) void capture(&out, from, signer) {
+        const token = stringAt(from, one, "token")
+        const place = stringAt(from, one, "url")
+        const kind = stringAt(from, one, "type")
+        if !isToken(token) return
+        if kind == "http-01" {
+            out.web = text.Copy(place)
+            out.Path = "/.well-known/acme-challenge/" + token
+            out.Content = signer.proof(token)
+        }
+        if kind == "dns-01" {
+            out.name = text.Copy(place)
+            out.Record = "_acme-challenge." + out.Host
+            out.Text = recordText(signer.proof(token))
+        }
+    })
+    .Some(out)
+}
+
+// Tells that a token has only the signs it may have. Programs make names of
+// files with it.
+fn isToken(token String) bool {
+    const data = octets.FromText(token)
+    var at usize = 0
+    while at < data.Len() {
+        const code = data.At(at)
+        const isLetter = (code | 32) >= 97 && (code | 32) <= 122
+        const isDigit = code >= 48 && code <= 57
+        if !isLetter && !isDigit && code != 45 && code != 95 return false
+        at += 1
+    }
+    at > 0
+}
+
+fn recordText(proof String) String {
+    const data = octets.FromText(proof)
+    const hash = sha2.Sum(.SHA256, data.Bytes())
+    basex.Encode(octets.FromBytes(hash), .Base64URL)
+}
+
+// Finds what went wrong with a host.
+fn proofFault(from jsontree.Document) Problem {
+    var out = Problem {
+        Status = 0
+        Kind = ""
+        Reason = "the check failed"
+        Host = wordsOr(from.String("identifier.value"))
+        Wait = 0
+    }
+    const list = from.Field(from.Root(), "challenges") else {
+        return out
+    }
+    from.Each(list, fn(one jsontree.Node) void capture(&out, from) {
+        const fault = faultIn(from, one) else {
+            return
+        }
+        out.Kind = text.Copy(fault.Kind)
+        out.Reason = text.Copy(fault.Reason)
+    })
+    out
+}

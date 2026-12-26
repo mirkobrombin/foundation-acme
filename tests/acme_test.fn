@@ -1,0 +1,241 @@
+package acme
+
+import jose
+import jsontree
+import octets
+import pubkey
+import std.format
+import std.net
+import std.time
+import x509
+
+fn newKey() pubkey.PrivateKey {
+    const out = pubkey.NewKey(.P256) else reason {
+        panic(reason)
+    }
+    out
+}
+
+fn listening() own net.TcpListener {
+    const out = net.Listen("127.0.0.1", 0) else {
+        panic("cannot listen")
+    }
+    out
+}
+
+fn settings(port u64) Config {
+    var out = At("http://127.0.0.1:" + format.U64(port) + "/directory")
+    out.Agrees = true
+    out.Contacts.Push("ann@example.org")
+    out.Web.Patience = time.Seconds(10)
+    out
+}
+
+fn opened(config Config, key pubkey.PrivateKey) own Client {
+    const opening = Open(config, key)
+    const tried = $opening.wait()
+    const out = tried else reason {
+        panic(Reason(reason))
+    }
+    out
+}
+
+fn ordered(handle Handle) Order {
+    const ordering = handle.Order(["example.org", "192.0.2.1"])
+    const tried = $ordering.wait()
+    const out = tried else reason {
+        panic(Reason(reason))
+    }
+    out
+}
+
+fn left($client own Client) void {
+    const closing = $client.Close()
+    $closing.wait()
+}
+
+test "a certificate is ordered, checked and made" {
+    const listener = listening()
+    const port = listener.Port
+    const serving = spawn serve($listener, true)
+    const account = newKey()
+    const client = opened(settings(port), account)
+    const base = "http://127.0.0.1:" + format.U64(port)
+    expect(client.Handle.Account() == base + "/account/1")
+    const order = ordered(client.Handle)
+    expect(order.Address == base + "/order/1" && order.Proofs.Len() == 1)
+    const proof = order.Proofs.At(0, copyProof) else {
+        panic("no proof")
+    }
+    expect(proof.Record == "_acme-challenge.example.org")
+    // A token that would lead out of the folder is not taken.
+    expect(proof.Path == "" && !proof.IsDone)
+    const thumb = jose.FromPublic("", account.Public()).Thumbprint()
+    expect(proof.Text == recordText("abc_-." + thumb))
+    const checking = client.Handle.Check($order, .Name)
+    const checked = $checking.wait()
+    const ready = checked else reason {
+        panic(Reason(reason))
+    }
+    const key = newKey()
+    const finishing = client.Handle.Finish($ready, key)
+    const finished = $finishing.wait()
+    const issued = finished else reason {
+        panic(Reason(reason))
+    }
+    expect(issued.From == 1700000000 && issued.Until > issued.From)
+    const list = x509.Parse(issued.Chain) else reason {
+        panic(reason)
+    }
+    expect(list.Len() == 2)
+    const first = list.At(0, copyCertificate) else {
+        panic("no certificate")
+    }
+    const revoking = client.Handle.Revoke(first)
+    const revoked = $revoking.wait()
+    match revoked {
+        Ok: {}
+        Err(reason): panic(Reason(reason))
+    }
+    left($client)
+    const wrong = $serving.wait()
+    if wrong != "" {
+        panic(wrong)
+    }
+}
+
+test "a failed check tells why" {
+    const listener = listening()
+    const port = listener.Port
+    const serving = spawn serve($listener, false)
+    const client = opened(settings(port), newKey())
+    const order = ordered(client.Handle)
+    const strange = client.Handle.Check($ordered(client.Handle), .Web)
+    const refused = $strange.wait()
+    expect(faultOf($refused) ==
+        "this cannot be asked: example.org cannot be shown this way")
+    const checking = client.Handle.Check($order, .Name)
+    const checked = $checking.wait()
+    expect(faultOf($checked) ==
+        "the authority refuses example.org (dns): no such name")
+    left($client)
+    const wrong = $serving.wait()
+    if wrong != "" {
+        panic(wrong)
+    }
+}
+
+fn faultOf($result Result<Order, Error>) String {
+    match result {
+        Ok(order): "none"
+        Err(reason): Reason(reason)
+    }
+}
+
+fn expectTerms(error Error) void {
+    match error {
+        Refused(problem): {
+            expect(problem.Kind == "userActionRequired")
+            expect(problem.Status == 400 && problem.Wait == 7)
+            expect(problem.Reason == "agree first")
+        }
+        _: panic(Reason(error))
+    }
+}
+
+fn isTaken(kind pubkey.Kind) bool {
+    const key = pubkey.NewKey(kind) else reason {
+        panic(reason)
+    }
+    const made = newSigner(key) else {
+        return false
+    }
+    made.thumb != ""
+}
+
+fn isTied(config Config, signer signer) bool {
+    const words = binding(config, signer, "x") else {
+        return false
+    }
+    words != ""
+}
+
+test "terms have to be taken" {
+    const listener = listening()
+    var config = settings(listener.Port)
+    config.Agrees = false
+    const serving = spawn serve($listener, true)
+    const opening = Open(config, newKey())
+    const tried = $opening.wait()
+    match tried {
+        Ok(client): panic("it opens")
+        Err(reason): expectTerms(reason)
+    }
+    const wrong = $serving.wait()
+    expect(wrong == "")
+}
+
+test "the terms can be read first" {
+    const listener = listening()
+    const config = settings(listener.Port)
+    const serving = spawn serve($listener, true)
+    const asking = Terms(config)
+    const asked = $asking.wait()
+    const address = asked else reason {
+        panic(Reason(reason))
+    }
+    expect(address == "https://a/terms")
+    const wrong = $serving.wait()
+    expect(wrong == "")
+}
+
+test "problems in parts tell the first one" {
+    const words = "{\"type\":\"urn:ietf:params:acme:error:malformed\"," +
+        "\"detail\":\"Some of the names are bad\",\"subproblems\":[" +
+        "{\"type\":\"x\",\"detail\":\"not a public name\"," +
+        "\"identifier\":{\"type\":\"dns\",\"value\":\"a.internal\"}}]}"
+    const from = jsontree.Parse(words) else reason {
+        panic(reason)
+    }
+    expect(problemWords(problemIn(from, from.Root())) ==
+        "the authority refuses a.internal (malformed): " +
+        "Some of the names are bad: not a public name")
+}
+
+test "keys sign in the way that authorities know" {
+    const kinds [3]pubkey.Kind = [.P256, .P384, .Ed25519]
+    const sizes [3]usize = [64, 96, 64]
+    for index, kind in kinds {
+        const key = pubkey.NewKey(kind) else reason {
+            panic(reason)
+        }
+        const data = octets.FromText("words")
+        const signed = signature(key.DER(), data) else reason {
+            panic(reason)
+        }
+        expect(signed.Len() == sizes[index])
+    }
+    expect(isTaken(.P384) && !isTaken(.P521))
+}
+
+test "an outside account is tied to the key" {
+    var config = At("https://a/directory")
+    config.OutsideID = "kid-1"
+    config.OutsideKey = "zWNDZM6eQGHWpSRTPal5eIUYFTu7EajV" +
+        "IoguysqZ9wG44nMEtx3MUAsUDkMTQ12W"
+    const signer = newSigner(newKey()) else reason {
+        panic(reason)
+    }
+    const words = binding(config, signer, "https://a/new-acct") else reason {
+        panic(reason)
+    }
+    const from = jsontree.Parse(words) else reason {
+        panic(reason)
+    }
+    const head = plain(wordsOr(from.String("protected")))
+    expect(head == "{\"alg\":\"HS256\",\"kid\":\"kid-1\"," +
+        "\"url\":\"https://a/new-acct\"}")
+    expect(plain(wordsOr(from.String("payload"))) == signer.jwk)
+    config.OutsideKey = "?"
+    expect(!isTied(config, signer))
+}

@@ -1,0 +1,370 @@
+package acme
+
+import basex
+import jose
+import jsontree
+import octets
+import pubkey
+import std.concurrent
+import std.format
+import std.net
+import std.text
+import std.time
+import stream
+import x509
+
+// A small authority that keeps to RFC 8555 as far as the tests need. It checks
+// every signature and every number.
+struct authority {
+    base String
+    ca x509.Certificate
+    key pubkey.PrivateKey
+    // Holds the public key of the account, once there is one.
+    jwk String
+    count u64
+    // Counts how often the check of the host was looked at.
+    looks u64
+    // Tells what the check of the host comes to.
+    isGood bool
+    wasTold bool
+    // Counts how often the order was looked at after the end.
+    ends u64
+    chain String
+    // Holds the first thing that was wrong with a request.
+    wrong String
+
+    fn nonce(self) String {
+        "n" + format.U64(self.count)
+    }
+
+    fn blame(&self, reason String) void {
+        if self.wrong == "" {
+            self.wrong = text.Copy(reason)
+        }
+    }
+
+    // Returns the content of a request whose signature is right.
+    fn opened(&self, path String, body String) Option<String> {
+        const from = jsontree.Parse(body) else {
+            self.blame("no JSON")
+            return .None
+        }
+        const start = wordsOr(from.String("protected"))
+        const content = wordsOr(from.String("payload"))
+        const sign = decoded(wordsOr(from.String("signature")))
+        const head = jsontree.Parse(plain(start)) else {
+            self.blame("no head")
+            return .None
+        }
+        const key = head.Field(head.Root(), "jwk")
+        match key {
+            Some(node): {
+                self.jwk = head.TextOf(node)
+            }
+            None: {
+                const name = wordsOr(head.String("kid"))
+                if name != self.base + "/account/1" {
+                    self.blame("another account")
+                }
+            }
+        }
+        if wordsOr(head.String("url")) != self.base + path {
+            self.blame("another address")
+        }
+        if !isSigned(self.jwk, start + "." + content, sign) {
+            self.blame("a wrong signature")
+        }
+        if wordsOr(head.String("nonce")) != self.nonce() return .None
+        .Some(plain(content))
+    }
+
+    fn reply(&self, method String, path String, body String) String {
+        self.count += 1
+        if path == "/directory" return self.directory()
+        if method == "HEAD" return self.fine("", "")
+        // The number that was given last counts one less.
+        self.count -= 1
+        const content = self.opened(path, body)
+        self.count += 1
+        const words = content else {
+            return self.refused("badNonce", "too old")
+        }
+        // One number gets too old while the order is made.
+        if path == "/new-order" && self.count < 6 {
+            return self.refused("badNonce", "too old")
+        }
+        self.answer(path, words)
+    }
+
+    fn answer(&self, path String, words String) String {
+        if path == "/new-account" {
+            if !text.Contains(words, "\"termsOfServiceAgreed\":true") {
+                return self.refused("userActionRequired", "agree first")
+            }
+            return self.fine("/account/1", "{\"status\":\"valid\"}")
+        }
+        if path == "/new-order" {
+            const wanted = "{\"identifiers\":[{\"type\":\"dns\"," +
+                "\"value\":\"example.org\"},{\"type\":\"ip\"," +
+                "\"value\":\"192.0.2.1\"}]}"
+            if words != wanted {
+                self.blame("another order: " + words)
+            }
+            return self.fine("/order/1", self.order("pending"))
+        }
+        self.later(path, words)
+    }
+
+    fn later(&self, path String, words String) String {
+        if path == "/authz/1" return self.fine("", self.check())
+        if path == "/chall/1" {
+            self.wasTold = words == "{}"
+            return self.fine("", "{}")
+        }
+        if path == "/order/1" return self.fine("", self.progress())
+        if path == "/finish/1" {
+            self.make(words)
+            return self.fine("", self.order("processing"))
+        }
+        if path == "/cert/1" return self.fine("", self.chain)
+        if path == "/revoke" return self.fine("", "")
+        self.refused("malformed", "no such place")
+    }
+
+    fn progress(&self) String {
+        if self.chain == "" return self.order("ready")
+        self.ends += 1
+        self.order("valid" if self.ends > 1 else "processing")
+    }
+
+    fn make(&self, words String) void {
+        const from = jsontree.Parse(words) else {
+            self.blame("no request")
+            return
+        }
+        const der = decoded(wordsOr(from.String("csr")))
+        const request = x509.ReadRequest(der) else reason {
+            self.blame(reason)
+            return
+        }
+        var plan = x509.NewPlan("", 1700000000, 90)
+        plan.AddHost("example.org")
+        const made = plan.SignWith(request.Key, self.ca, self.key)
+        const certificate = made else reason {
+            self.blame(reason)
+            return
+        }
+        self.chain = certificate.PEM() + self.ca.PEM()
+    }
+
+    fn directory(self) String {
+        const base = text.Copy(self.base)
+        self.fine("", "{\"newNonce\":\"" + base + "/new-nonce\"," +
+            "\"newAccount\":\"" + base + "/new-account\"," +
+            "\"newOrder\":\"" + base + "/new-order\"," +
+            "\"revokeCert\":\"" + base + "/revoke\"," +
+            "\"meta\":{\"termsOfService\":\"https://a/terms\"}}")
+    }
+
+    fn order(self, status String) String {
+        const base = text.Copy(self.base)
+        "{\"status\":\"" + status + "\",\"identifiers\":[{\"type\":\"dns\"," +
+            "\"value\":\"example.org\"}],\"authorizations\":[\"" + base +
+            "/authz/1\"],\"finalize\":\"" + base + "/finish/1\"," +
+            "\"certificate\":\"" + base + "/cert/1\"}"
+    }
+
+    fn check(&self) String {
+        const base = text.Copy(self.base)
+        var status = "pending"
+        var fault = ""
+        if self.wasTold {
+            self.looks += 1
+        }
+        if self.looks > 1 {
+            status = "valid" if self.isGood else "invalid"
+        }
+        if status == "invalid" {
+            fault = ",\"error\":{\"type\":\"urn:ietf:params:acme:error:dns\"," +
+                "\"detail\":\"no such name\"}"
+        }
+        "{\"status\":\"" + status + "\",\"identifier\":{\"type\":\"dns\"," +
+            "\"value\":\"example.org\"},\"challenges\":[{\"type\":\"dns-01\"" +
+            ",\"url\":\"" + base + "/chall/1\",\"token\":\"abc_-\"" + fault +
+            "},{\"type\":\"new-01\",\"url\":\"x\"},{\"type\":\"http-01\"," +
+            "\"url\":\"" + base + "/chall/2\",\"token\":\"../a\"}]}"
+    }
+
+    fn fine(self, place String, body String) String {
+        var more = ""
+        if place != "" {
+            more = "Location: " + self.base + place + "\r\n"
+        }
+        self.written("200 OK", more, body)
+    }
+
+    fn refused(self, kind String, reason String) String {
+        self.written(
+            "400 Bad Request",
+            "Retry-After: 7\r\n",
+            "{\"type\":\"urn:ietf:params:acme:error:" + kind +
+            "\",\"detail\":\"" + reason + "\"}"
+        )
+    }
+
+    fn written(self, status String, more String, body String) String {
+        "HTTP/1.1 " + status + "\r\nReplay-Nonce: " + self.nonce() + "\r\n" +
+            more + "Content-Length: " + format.U64(text.ByteLen(body)) +
+            "\r\n\r\n" + body
+    }
+}
+
+fn plain(words String) String {
+    textOf(decoded(words))
+}
+
+fn textOf(data octets.Octets) String {
+    wordsOr(data.Text())
+}
+
+fn decoded(words String) octets.Octets {
+    const out = basex.Decode(words, .Base64URL) else {
+        return octets.New()
+    }
+    out
+}
+
+fn isSigned(jwk String, words String, sign octets.Octets) bool {
+    const key = jose.ParseKey(jwk) else {
+        return false
+    }
+    const public = key.Public() else {
+        return false
+    }
+    const signature = pubkey.FromFixed(.P256, sign) else {
+        return false
+    }
+    public.Verify(.ECDSA256, octets.FromText(words), signature)
+}
+
+// Serves one client until it leaves, and returns what was wrong.
+task serve($listener own net.TcpListener, isGood bool) String {
+    const base = "http://127.0.0.1:" + format.U64(listener.Port)
+    const accepting = spawn net.Accept($listener)
+    const accepted = $accepting.wait()
+    const net.AcceptOutcome { Listener Value } = accepted
+    discard Listener
+    const connection = Value else {
+        return "nobody came"
+    }
+    const line = stream.Over($connection, time.Seconds(20)) else {
+        return "no stream"
+    }
+    var now = newAuthority(base, isGood)
+    var current = line
+    while true {
+        const heading = spawn heads($current)
+        const headed = $heading.wait()
+        const request = headed else {
+            break
+        }
+        const asked { line as inside words } = request
+        const size = sizeIn(words)
+        const filling = inside.Need(size)
+        const filled = $filling.wait()
+        const full = filled else {
+            return "a body without its end"
+        }
+        var next = full
+        const body = textOf(next.Take(size))
+        const answer = now.reply(partOf(words, 0), partOf(words, 1), body)
+        const writing = next.Write($octets.FromText(answer))
+        const written = $writing.wait()
+        const after = written else {
+            return "nobody listens"
+        }
+        current = after
+    }
+    text.Copy(now.wrong)
+}
+
+fn newAuthority(base String, isGood bool) authority {
+    const key = pubkey.NewKey(.P256) else reason {
+        panic(reason)
+    }
+    const plan = x509.NewAuthorityPlan("Test", 1700000000, 3650)
+    const ca = plan.SignSelf(key) else reason {
+        panic(reason)
+    }
+    authority {
+        base = text.Copy(base)
+        ca = ca
+        key = key
+        jwk = ""
+        count = 0
+        looks = 0
+        isGood = isGood
+        wasTold = false
+        ends = 0
+        chain = ""
+        wrong = ""
+    }
+}
+
+@concurrent.Transferable()
+struct asked {
+    line own stream.Stream
+    words String
+}
+
+// Reads the lines before a body.
+task heads($line own stream.Stream) Option<asked> {
+    var current = line
+    var words = ""
+    while true {
+        const reading = current.Line(8192)
+        const read = $reading.wait()
+        const got = read else {
+            return .None
+        }
+        const stream.Line { Stream Data } = got
+        current = Stream
+        const one = textOf(Data)
+        if one == "" return .Some(asked { line = current words = words })
+        words = words + one + "\n"
+    }
+    .None
+}
+
+fn sizeIn(words String) usize {
+    const mark = "Content-Length: "
+    const at = text.Find(words, mark) else {
+        return 0
+    }
+    const data = octets.FromText(words)
+    var place = usize.From(at + text.ByteLen(mark))
+    var out usize = 0
+    while place < data.Len() && data.At(place) != 10 {
+        out = out * 10 + usize.From(data.At(place) - 48)
+        place += 1
+    }
+    out
+}
+
+// Returns a word of the first line.
+fn partOf(words String, place usize) String {
+    const data = octets.FromText(words)
+    var start usize = 0
+    var at usize = 0
+    while at < place {
+        const end = data.Find(32, start) else {
+            return ""
+        }
+        start = end + 1
+        at += 1
+    }
+    const end = data.Find(32, start) else {
+        return ""
+    }
+    textOf(data.Part(start, end))
+}

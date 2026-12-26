@@ -1,0 +1,73 @@
+package acme
+
+import fetch
+import std.concurrent
+import std.text
+import std.time
+import vec
+
+// Tells which authority to ask, and for whom.
+@concurrent.Transferable()
+struct Config {
+    // Holds the address of the directory, where the authority tells all others.
+    Directory String
+    // Holds the mail addresses that the authority may write to. It may be
+    // empty.
+    Contacts vec.Vec<String>
+    // Tells that whoever runs this program agrees to the terms of the
+    // authority. Most give no certificates before.
+    Agrees bool
+    // Holds the number of an account that is known elsewhere, for authorities
+    // that want one, or nothing.
+    OutsideID String
+    // Holds the secret that belongs to that number, as the authority writes
+    // it.
+    OutsideKey String
+    // Holds how long the authority may take for its checks and for a
+    // certificate.
+    Patience time.Duration
+    // Tells how to connect.
+    Web fetch.Config
+
+    // Returns the same settings again.
+    fn Copy(self) Config {
+        var contacts = vec.New<String>()
+        self.Contacts.Each(fn(at usize, one String) void capture(&contacts) {
+            contacts.Push(text.Copy(one))
+        })
+        Config {
+            Directory = text.Copy(self.Directory)
+            Contacts = contacts
+            Agrees = self.Agrees
+            OutsideID = text.Copy(self.OutsideID)
+            OutsideKey = text.Copy(self.OutsideKey)
+            Patience = self.Patience
+            Web = self.Web.Copy()
+        }
+    }
+}
+
+// Returns the usual settings for an authority by the address of its directory.
+fn At(directory String) Config {
+    Config {
+        Directory = text.Copy(directory)
+        Contacts = vec.New<String>()
+        Agrees = false
+        OutsideID = ""
+        OutsideKey = ""
+        Patience = time.Seconds(300)
+        Web = fetch.Usual()
+    }
+}
+
+// Returns the settings for Let's Encrypt. Use `Practice` while trying things
+// out, for the number of certificates in a week is limited.
+fn LetsEncrypt() Config {
+    At("https://acme-v02.api.letsencrypt.org/directory")
+}
+
+// Returns the settings for the place where Let's Encrypt lets programs
+// practice. No browser trusts its certificates.
+fn Practice() Config {
+    At("https://acme-staging-v02.api.letsencrypt.org/directory")
+}

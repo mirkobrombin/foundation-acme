@@ -1,0 +1,203 @@
+package acme
+
+import fetch
+import jsontree
+import octets
+import std.concurrent
+import std.parse
+import std.text
+
+// The addresses that an authority tells.
+@concurrent.Transferable()
+struct places {
+    nonce String
+    account String
+    order String
+    revoke String
+    terms String
+    needsOutside bool
+
+    fn Copy(self) places {
+        places {
+            nonce = text.Copy(self.nonce)
+            account = text.Copy(self.account)
+            order = text.Copy(self.order)
+            revoke = text.Copy(self.revoke)
+            terms = text.Copy(self.terms)
+            needsOutside = self.needsOutside
+        }
+    }
+}
+
+fn placesIn(words String) Option<places> {
+    const from = jsontree.Parse(words) else {
+        return .None
+    }
+    const root = from.Root()
+    const outside = from.Bool("meta.externalAccountRequired")
+    const out = places {
+        nonce = stringAt(from, root, "newNonce")
+        account = stringAt(from, root, "newAccount")
+        order = stringAt(from, root, "newOrder")
+        revoke = stringAt(from, root, "revokeCert")
+        terms = wordsOr(from.String("meta.termsOfService"))
+        needsOutside = isTrue(outside)
+    }
+    if out.nonce == "" || out.account == "" || out.order == "" return .None
+    .Some(out)
+}
+
+// What a request needs besides its content.
+@concurrent.Transferable()
+struct line {
+    web fetch.Handle
+    signer signer
+    places places
+
+    fn Copy(self) line {
+        line {
+            web = self.web.Clone()
+            signer = self.signer.Copy()
+            places = self.places.Copy()
+        }
+    }
+}
+
+// What an authority answers.
+@concurrent.Transferable()
+struct answer {
+    // Holds the address of what was made, or nothing.
+    place String
+    // Counts the seconds until it is worth to ask again, or zero.
+    wait u64
+    body octets.Octets
+
+    fn words(self) String {
+        const out = self.body.Text() else {
+            return ""
+        }
+        out
+    }
+
+    fn document(self) Result<jsontree.Document, Error> {
+        const out = jsontree.Parse(self.words()) else {
+            return .Err(damaged("it sends no JSON"))
+        }
+        .Ok(out)
+    }
+}
+
+// Asks for a number that is good for one request.
+task nonce($line line) Result<String, Error> {
+    const asking = line.web.Send($fetch.New("HEAD", line.places.nonce))
+    const asked = $asking.wait()
+    const response = asked else reason {
+        return .Err(.Network(error = reason))
+    }
+    const number = response.Headers.At("replay-nonce") else {
+        return .Err(damaged("it gives no number for a request"))
+    }
+    .Ok(number)
+}
+
+// Sends something with a signature. An empty payload only asks. A number may
+// have become too old, and then the authority wants another one.
+task call(
+    $line line,
+    $address String,
+    $payload String
+) Result<answer, Error> {
+    var round = 1
+    while true {
+        const numbering = spawn nonce($line.Copy())
+        const numbered = $numbering.wait()
+        const number = numbered else reason {
+            return .Err(reason)
+        }
+        const written = line.signer.envelope(address, number, payload)
+        const words = written else reason {
+            return .Err(.Invalid(reason = reason))
+        }
+        const data = octets.FromText(words)
+        const kind = "application/jose+json"
+        const sending = line.web.Send($fetch.Post(address, kind, data))
+        const sent = $sending.wait()
+        const response = sent else reason {
+            return .Err(.Network(error = reason))
+        }
+        if response.IsFine() {
+            return .Ok(answer {
+                place = headerOf(response, "location")
+                wait = waitIn(response)
+                body = response.Body.Copy()
+            })
+        }
+        const problem = problemOf(response)
+        const isOld = problem.Kind == "badNonce"
+        if !isOld || round == 5 return .Err(.Refused(problem = problem))
+        round += 1
+    }
+    .Err(.Late)
+}
+
+fn headerOf(response fetch.Response, name String) String {
+    const value = response.Headers.At(name) else {
+        return ""
+    }
+    value
+}
+
+// Reads how long to wait. A date in place of seconds is rare, and a minute is
+// a good guess for it.
+fn waitIn(response fetch.Response) u64 {
+    const words = headerOf(response, "retry-after")
+    if words == "" return 0
+    const seconds = parse.U64(words) else {
+        return 60
+    }
+    seconds
+}
+
+fn problemOf(response fetch.Response) Problem {
+    const words = wordsOr(response.Text())
+    var out = Problem {
+        Status = response.Status
+        Kind = ""
+        Reason = ""
+        Host = ""
+        Wait = waitIn(response)
+    }
+    const from = jsontree.Parse(words) else {
+        return out
+    }
+    const known = problemIn(from, from.Root())
+    out.Kind = text.Copy(known.Kind)
+    out.Reason = text.Copy(known.Reason)
+    out.Host = text.Copy(known.Host)
+    out
+}
+
+task rest(seconds u64) void {
+    const span = seconds * 1000000000
+    const Channel { sender receiver } = channel<bool>(1)
+    select {
+        const nothing = receiver.receive(): {}
+        timeout span: {}
+        else error: {}
+    }
+    discard sender
+}
+
+fn wordsOr(words Option<String>) String {
+    match words {
+        Some(known): text.Copy(known)
+        None: ""
+    }
+}
+
+fn isTrue(value Option<bool>) bool {
+    const known = value else {
+        return false
+    }
+    known
+}

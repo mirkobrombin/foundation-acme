@@ -1,0 +1,138 @@
+package acme
+
+import fetch
+import jsontree
+import std.concurrent
+import std.format
+import std.text
+
+// Tells why something did not work.
+enum Error {
+    // It cannot be asked as it is, for the reason given.
+    Invalid(reason String)
+    // The authority does not do it.
+    Refused(problem Problem)
+    // The authority was not reached, or left early.
+    Network(error fetch.Error)
+    // The authority does not answer as it should, for the reason given.
+    Damaged(reason String)
+    // The authority did not finish in time.
+    Late
+}
+
+// What an authority says when it does not do something.
+@concurrent.Transferable()
+struct Problem {
+    // Holds the number of the answer, such as 429, or zero when a check of a
+    // host failed.
+    Status u64
+    // Holds the kind in one word, such as `rateLimited` or `unauthorized`.
+    Kind String
+    // Holds the reason for people.
+    Reason String
+    // Holds the host it is about, or nothing.
+    Host String
+    // Counts the seconds to wait before asking again, or zero when the
+    // authority does not tell.
+    Wait u64
+
+    // Returns another one with the same contents.
+    fn Copy(self) Problem {
+        Problem {
+            Status = self.Status
+            Kind = text.Copy(self.Kind)
+            Reason = text.Copy(self.Reason)
+            Host = text.Copy(self.Host)
+            Wait = self.Wait
+        }
+    }
+}
+
+// Returns an error in words.
+fn Reason(error Error) String {
+    match error {
+        Invalid(reason): "this cannot be asked: " + reason
+        Refused(problem): problemWords(problem)
+        Network(error): fetch.Reason(error)
+        Damaged(reason): "the authority answers wrongly: " + reason
+        Late: "the authority did not finish in time"
+    }
+}
+
+fn problemWords(problem Problem) String {
+    var out = "the authority refuses"
+    if problem.Host != "" {
+        out = out + " " + problem.Host
+    }
+    if problem.Kind != "" {
+        out = out + " (" + problem.Kind + ")"
+    }
+    if problem.Reason == "" {
+        return out + ": status " + format.U64(problem.Status)
+    }
+    out + ": " + problem.Reason
+}
+
+fn invalid(reason String) Error {
+    .Invalid(reason = text.Copy(reason))
+}
+
+fn damaged(reason String) Error {
+    .Damaged(reason = text.Copy(reason))
+}
+
+// Reads a problem in the form of RFC 9457. When it is made of others, the
+// first of them tells most.
+fn problemIn(from jsontree.Document, node jsontree.Node) Problem {
+    var out = Problem {
+        Status = 0
+        Kind = lastWord(stringAt(from, node, "type"))
+        Reason = stringAt(from, node, "detail")
+        Host = ""
+        Wait = 0
+    }
+    const parts = from.Field(node, "subproblems") else {
+        return out
+    }
+    const first = from.Item(parts, 0) else {
+        return out
+    }
+    const inner = problemIn(from, first)
+    if inner.Reason != "" {
+        out.Reason = out.Reason + ": " + inner.Reason
+    }
+    const host = from.Field(first, "identifier") else {
+        return out
+    }
+    out.Host = stringAt(from, host, "value")
+    out
+}
+
+// Kinds are written such as `urn:ietf:params:acme:error:badNonce`.
+fn lastWord(kind String) String {
+    var rest = text.Copy(kind)
+    while true {
+        const at = text.Find(rest, ":") else {
+            break
+        }
+        const next = text.Slice(rest, at + 1, text.ByteLen(rest)) else {
+            break
+        }
+        rest = next
+    }
+    rest
+}
+
+fn stringAt(
+    from jsontree.Document,
+    node jsontree.Node,
+    name String
+) String {
+    const field = from.Field(node, name) else {
+        return ""
+    }
+    const words = from.AsString(field) else {
+        return ""
+    }
+    words
+}

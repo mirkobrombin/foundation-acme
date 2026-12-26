@@ -1,0 +1,188 @@
+package acme
+
+import basex
+import jose
+import jsontree
+import octets
+import pubkey
+import sha2
+import std.concurrent
+import std.text
+
+// Signs what goes to an authority.
+@concurrent.Transferable()
+struct signer {
+    // Holds the key of the account in DER.
+    key octets.Octets
+    // Holds the name of the algorithm.
+    name String
+    // Holds the public half as JSON.
+    jwk String
+    // Holds the number that the authority finds the key by.
+    thumb String
+    // Holds the address of the account, or nothing before it is known.
+    account String
+
+    fn Copy(self) signer {
+        signer {
+            key = self.key.Copy()
+            name = text.Copy(self.name)
+            jwk = text.Copy(self.jwk)
+            thumb = text.Copy(self.thumb)
+            account = text.Copy(self.account)
+        }
+    }
+
+    // Writes a request with its signature, after RFC 8555, 6.2.
+    fn envelope(
+        self,
+        address String,
+        nonce String,
+        payload String
+    ) Result<String, String> {
+        var head = jsontree.NewWriter()
+        head.StartMap()
+        put(&head, "alg", self.name)
+        if self.account == "" {
+            head.Key("jwk")
+            putJSON(&head, self.jwk)
+        } else {
+            put(&head, "kid", self.account)
+        }
+        put(&head, "nonce", nonce)
+        put(&head, "url", address)
+        head.End()
+        const start = encoded(finished(&head))
+        const content = encoded(payload)
+        const data = octets.FromText(start + "." + content)
+        const signature = signature(self.key, data) else reason {
+            return .Err(reason)
+        }
+        .Ok(wrapped(start, content, signature))
+    }
+
+    // Shows that this account was asked, for the check of a host.
+    fn proof(self, token String) String {
+        token + "." + self.thumb
+    }
+}
+
+fn encoded(words String) String {
+    basex.Encode(octets.FromText(words), .Base64URL)
+}
+
+fn wrapped(
+    start String,
+    content String,
+    signature octets.Octets
+) String {
+    var out = jsontree.NewWriter()
+    out.StartMap()
+    put(&out, "protected", start)
+    put(&out, "payload", content)
+    put(&out, "signature", basex.Encode(signature, .Base64URL))
+    out.End()
+    finished(&out)
+}
+
+fn put(&into jsontree.Writer, name String, value String) void {
+    into.Key(name)
+    into.String(value)
+}
+
+fn putJSON(&into jsontree.Writer, source String) void {
+    const known = jsontree.Parse(source) else reason {
+        panic(reason)
+    }
+    into.Value(known, known.Root())
+}
+
+fn finished(&from jsontree.Writer) String {
+    const out = from.Finish() else reason {
+        panic(reason)
+    }
+    out
+}
+
+fn algorithmFor(kind pubkey.Kind) Option<String> {
+    match kind {
+        P256: .Some("ES256")
+        P384: .Some("ES384")
+        RSA: .Some("RS256")
+        Ed25519: .Some("EdDSA")
+        _: .None
+    }
+}
+
+fn schemeFor(kind pubkey.Kind) pubkey.Scheme {
+    match kind {
+        P256: .ECDSA256
+        P384: .ECDSA384
+        RSA: .RSA256
+        _: .EdDSA
+    }
+}
+
+fn isCurve(kind pubkey.Kind) bool {
+    match kind {
+        P256: true
+        P384: true
+        _: false
+    }
+}
+
+fn newSigner(key pubkey.PrivateKey) Result<signer, String> {
+    const name = algorithmFor(key.Kind()) else {
+        return .Err("authorities do not know this kind of key")
+    }
+    const public = jose.FromPublic("", key.Public())
+    const jwk = public.PublicJSON() else {
+        return .Err("the key has no public half")
+    }
+    .Ok(signer {
+        key = key.DER()
+        name = name
+        jwk = jwk
+        thumb = public.Thumbprint()
+        account = ""
+    })
+}
+
+fn signature(
+    der octets.Octets,
+    data octets.Octets
+) Result<octets.Octets, String> {
+    const key = pubkey.ReadPrivate(der) else reason {
+        return .Err(reason)
+    }
+    const signed = key.Sign(schemeFor(key.Kind()), data) else reason {
+        return .Err(reason)
+    }
+    if !isCurve(key.Kind()) return .Ok(signed)
+    const fixed = pubkey.ToFixed(key.Kind(), signed) else {
+        return .Err("the signature has an unknown form")
+    }
+    .Ok(fixed)
+}
+
+// Ties the key to an account that is known elsewhere, after RFC 8555, 7.3.4.
+fn binding(
+    config Config,
+    signer signer,
+    address String
+) Result<String, String> {
+    const secret = basex.Decode(config.OutsideKey, .Base64URL) else {
+        return .Err("the secret of the outside account is not Base64")
+    }
+    var head = jsontree.NewWriter()
+    head.StartMap()
+    put(&head, "alg", "HS256")
+    put(&head, "kid", config.OutsideID)
+    put(&head, "url", address)
+    head.End()
+    const start = encoded(finished(&head))
+    const content = encoded(signer.jwk)
+    const data = octets.FromText(start + "." + content)
+    const code = sha2.Hmac(.SHA256, secret.Bytes(), data.Bytes())
+    .Ok(wrapped(start, content, octets.FromBytes(code)))
+}

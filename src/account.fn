@@ -1,0 +1,559 @@
+package acme
+
+import basex
+import fetch
+import jsontree
+import octets
+import pubkey
+import std.concurrent
+import std.text
+import std.time
+import vec
+import x509
+
+// Asks an authority in the name of an account. Give each task a clone of it.
+@concurrent.Transferable()
+struct Handle {
+    config Config
+    line line
+
+    // Returns another handle to the same account.
+    fn Clone(self) Handle {
+        Handle { config = self.config.Copy() line = self.line.Copy() }
+    }
+
+    // Returns the address of the account, which is its name.
+    fn Account(self) String {
+        text.Copy(self.line.signer.account)
+    }
+
+    // Orders a certificate for some hosts, such as `example.org`,
+    // `*.example.org` or an address. The order tells what to show for each.
+    fn Order(self, hosts [String]) Task<Result<Order, Error>> {
+        var names = vec.New<String>()
+        for host in hosts {
+            names.Push(text.Copy(host))
+        }
+        spawn order(self.line.Copy(), $names)
+    }
+
+    // Tells the authority that all proofs are where it can see them, waits for
+    // its checks and returns the order again. After that the proofs can go.
+    fn Check(
+        self,
+        $order Order,
+        $way Way
+    ) Task<Result<Order, Error>> {
+        spawn check(self.Clone(), $order, $way)
+    }
+
+    // Asks for the certificate of an order that was checked. The key is the
+    // one of the server. It must not be the one of the account.
+    fn Finish(
+        self,
+        $order Order,
+        key pubkey.PrivateKey
+    ) Task<Result<Issued, Error>> {
+        spawn finish(self.Clone(), $order, $key.DER())
+    }
+
+    // Looks where an order stands, such as one from before a restart.
+    fn Look(self, address String) Task<Result<Order, Error>> {
+        spawn look(self.line.Copy(), $text.Copy(address))
+    }
+
+    // Tells everybody that a certificate is no longer good, for when its key
+    // was lost or stolen.
+    fn Revoke(
+        self,
+        certificate x509.Certificate
+    ) Task<Result<void, Error>> {
+        spawn revoke(self.line.Copy(), $certificate.DER())
+    }
+}
+
+// A certificate that was made.
+@concurrent.Transferable()
+struct Issued {
+    // Holds the certificate and those between it and the authority, as PEM.
+    // Servers want it whole.
+    Chain String
+    // Holds the first second in which it is good, since 1970.
+    From i64
+    // Holds the last one. Get a new certificate when a third of the time is
+    // left.
+    Until i64
+}
+
+// Asks an authority over connections that it keeps.
+struct Client {
+    // Asks the authority.
+    Handle Handle
+    web own fetch.Client
+
+    // Closes the connections. It waits until all clones of the handle are gone.
+    fn Close($self) Task<void> {
+        const Client { Handle web } = self
+        discard Handle
+        const closing = $web.Close()
+        closing
+    }
+}
+
+// Asks what the terms of an authority are, and returns their address.
+fn Terms(config Config) Task<Result<String, Error>> {
+    spawn terms($config.Copy())
+}
+
+// Enters with the key of an account, and makes the account when there is none
+// with it. Keep the key, for the account can do anything with the certificates
+// of its hosts. `pubkey.NewKey(.P256)` makes a good one.
+fn Open(
+    config Config,
+    key pubkey.PrivateKey
+) Task<Result<own Client, Error>> {
+    spawn open($config.Copy(), $key.DER())
+}
+
+task terms($config Config) Result<String, Error> {
+    const web = fetch.Open(config.Web)
+    const asking = spawn directory($web.Handle.Clone(), $config.Copy())
+    const asked = $asking.wait()
+    const closing = $web.Close()
+    $closing.wait()
+    const known = asked else reason {
+        return .Err(reason)
+    }
+    .Ok(text.Copy(known.terms))
+}
+
+task directory(
+    $web fetch.Handle,
+    $config Config
+) Result<places, Error> {
+    const asking = web.Send($fetch.Get(config.Directory))
+    const asked = $asking.wait()
+    const response = asked else reason {
+        return .Err(.Network(error = reason))
+    }
+    if !response.IsFine() {
+        return .Err(.Refused(problem = problemOf(response)))
+    }
+    const known = placesIn(wordsOr(response.Text())) else {
+        return .Err(damaged("this is no directory of an authority"))
+    }
+    .Ok(known)
+}
+
+task open(
+    $config Config,
+    $der octets.Octets
+) Result<own Client, Error> {
+    const key = pubkey.ReadPrivate(der) else reason {
+        return .Err(.Invalid(reason = reason))
+    }
+    const signer = newSigner(key) else reason {
+        return .Err(.Invalid(reason = reason))
+    }
+    const web = fetch.Open(config.Web)
+    const asking = spawn directory($web.Handle.Clone(), $config.Copy())
+    const asked = $asking.wait()
+    const places = asked else reason {
+        return .Err(reason)
+    }
+    const line = line {
+        web = web.Handle.Clone()
+        signer = signer
+        places = places
+    }
+    const entering = spawn enter($config.Copy(), $line)
+    const entered = $entering.wait()
+    const ready = entered else reason {
+        return .Err(reason)
+    }
+    const handle = Handle { config = config line = ready }
+    .Ok(own Client { Handle = handle web = web })
+}
+
+// Makes the account or finds it.
+task enter($config Config, $line line) Result<line, Error> {
+    const hasOutside = config.OutsideID != ""
+    if line.places.needsOutside && !hasOutside {
+        return .Err(invalid("this authority wants an account from elsewhere"))
+    }
+    const written = accountWords(config, line)
+    const payload = written else reason {
+        return .Err(.Invalid(reason = reason))
+    }
+    const address = text.Copy(line.places.account)
+    const calling = spawn call($line.Copy(), $address, $payload)
+    const called = $calling.wait()
+    const answer = called else reason {
+        return .Err(reason)
+    }
+    if answer.place == "" return .Err(damaged("the account has no name"))
+    var out = line
+    out.signer.account = text.Copy(answer.place)
+    .Ok(out)
+}
+
+fn accountWords(config Config, line line) Result<String, String> {
+    var out = jsontree.NewWriter()
+    out.StartMap()
+    if config.Agrees {
+        out.Key("termsOfServiceAgreed")
+        out.Bool(true)
+    }
+    if !config.Contacts.IsEmpty() {
+        out.Key("contact")
+        out.StartList()
+        config.Contacts.Each(fn(at usize, one String) void capture(&out) {
+            out.String("mailto:" + one)
+        })
+        out.End()
+    }
+    if config.OutsideID != "" {
+        const tied = binding(config, line.signer, line.places.account)
+        const words = tied else reason {
+            return .Err(reason)
+        }
+        out.Key("externalAccountBinding")
+        putJSON(&out, words)
+    }
+    out.End()
+    .Ok(finished(&out))
+}
+
+task order(
+    $line line,
+    $hosts vec.Vec<String>
+) Result<Order, Error> {
+    if hosts.IsEmpty() return .Err(invalid("a certificate needs a host"))
+    const payload = payloadFor(hosts)
+    const address = text.Copy(line.places.order)
+    const calling = spawn call($line.Copy(), $address, $payload)
+    const called = $calling.wait()
+    const answer = called else reason {
+        return .Err(reason)
+    }
+    if answer.place == "" return .Err(damaged("the order has no name"))
+    const from = answer.document() else reason {
+        return .Err(reason)
+    }
+    const filling = spawn filled($line, $orderIn(from, answer.place))
+    const out = $filling.wait()
+    out
+}
+
+task look($line line, $address String) Result<Order, Error> {
+    const calling = spawn call($line.Copy(), $text.Copy(address), $"")
+    const called = $calling.wait()
+    const answer = called else reason {
+        return .Err(reason)
+    }
+    const from = answer.document() else reason {
+        return .Err(reason)
+    }
+    const filling = spawn filled($line, $orderIn(from, address))
+    const out = $filling.wait()
+    out
+}
+
+// Asks for what to show for each host of an order.
+task filled($line line, $order Order) Result<Order, Error> {
+    var out = order
+    var at usize = 0
+    while at < out.places.Len() {
+        const address = nameAt(out.places, at)
+        const calling = spawn call($line.Copy(), $text.Copy(address), $"")
+        const called = $calling.wait()
+        const answer = called else reason {
+            return .Err(reason)
+        }
+        const from = answer.document() else reason {
+            return .Err(reason)
+        }
+        const proof = proofIn(from, address, line.signer) else {
+            return .Err(damaged("a check has no host"))
+        }
+        out.Proofs.Push($proof)
+        at += 1
+    }
+    .Ok(out)
+}
+
+fn nameAt(names vec.Vec<String>, place usize) String {
+    const name = names.At(place, text.Copy) else {
+        return ""
+    }
+    name
+}
+
+fn copyProof(from Proof) Proof {
+    from.Copy()
+}
+
+task check(
+    $handle Handle,
+    $order Order,
+    $way Way
+) Result<Order, Error> {
+    var at usize = 0
+    // First all are told, so that the checks go on at the same time.
+    while at < order.Proofs.Len() {
+        const proof = order.Proofs.At(at, copyProof) else {
+            break
+        }
+        at += 1
+        if proof.IsDone continue
+        const place = proof.placeOf(way)
+        if place == "" {
+            return .Err(invalid(proof.Host + " cannot be shown this way"))
+        }
+        const calling = spawn call(handle.line.Copy(), $place, $"{}")
+        const called = $calling.wait()
+        const told = called else reason {
+            return .Err(reason)
+        }
+        discard told
+    }
+    const start = time.MonotonicNow()
+    at = 0
+    while at < order.Proofs.Len() {
+        const proof = order.Proofs.At(at, copyProof) else {
+            break
+        }
+        at += 1
+        if proof.IsDone continue
+        const waiting = spawn shown(handle.Clone(), $proof, start)
+        const waited = $waiting.wait()
+        const good = waited else reason {
+            return .Err(reason)
+        }
+        discard good
+    }
+    const address = text.Copy(order.Address)
+    const looking = spawn settled(handle.Clone(), $address, start)
+    const out = $looking.wait()
+    out
+}
+
+fn isLate(start time.MonotonicInstant, patience time.Duration) bool {
+    const passed = time.MonotonicNow().Since(start) else {
+        return false
+    }
+    passed.Nanoseconds() > patience.Nanoseconds()
+}
+
+// Chooses how long to wait before asking again.
+fn pause(asked u64, round u64) u64 {
+    if asked > 0 && asked < 60 return asked
+    if asked > 0 return 60
+    if round < 5 return round
+    5
+}
+
+// Waits until a host was checked.
+task shown(
+    $handle Handle,
+    $proof Proof,
+    start time.MonotonicInstant
+) Result<bool, Error> {
+    var round u64 = 1
+    while true {
+        const address = text.Copy(proof.address)
+        const calling = spawn call(handle.line.Copy(), $address, $"")
+        const called = $calling.wait()
+        const answer = called else reason {
+            return .Err(reason)
+        }
+        const from = answer.document() else reason {
+            return .Err(reason)
+        }
+        const status = statusOf(stringAt(from, from.Root(), "status"))
+        if isValid(status) return .Ok(true)
+        if isOver(status) return .Err(.Refused(problem = proofFault(from)))
+        if isLate(start, handle.config.Patience) return .Err(.Late)
+        const resting = spawn rest(pause(answer.wait, round))
+        $resting.wait()
+        round += 1
+    }
+    .Err(.Late)
+}
+
+// Waits until an order goes on to its next step.
+task settled(
+    $handle Handle,
+    $address String,
+    start time.MonotonicInstant
+) Result<Order, Error> {
+    var round u64 = 1
+    while true {
+        const place = text.Copy(address)
+        const calling = spawn call(handle.line.Copy(), $place, $"")
+        const called = $calling.wait()
+        const answer = called else reason {
+            return .Err(reason)
+        }
+        const from = answer.document() else reason {
+            return .Err(reason)
+        }
+        const now = orderIn(from, address)
+        if isReady(now.Status) || isValid(now.Status) return .Ok(now)
+        if isOver(now.Status) {
+            return .Err(.Refused(problem = faultOr(now.fault)))
+        }
+        if isLate(start, handle.config.Patience) return .Err(.Late)
+        const resting = spawn rest(pause(answer.wait, round))
+        $resting.wait()
+        round += 1
+    }
+    .Err(.Late)
+}
+
+fn faultOr(fault Option<Problem>) Problem {
+    match fault {
+        Some(problem): problem.Copy()
+        None: Problem {
+            Status = 0
+            Kind = ""
+            Reason = "the order failed"
+            Host = ""
+            Wait = 0
+        }
+    }
+}
+
+// Writes the request for a certificate.
+fn requestWords(
+    hosts vec.Vec<String>,
+    der octets.Octets
+) Result<String, String> {
+    const key = pubkey.ReadPrivate(der) else reason {
+        return .Err(reason)
+    }
+    // The times are not part of a request.
+    var plan = x509.NewPlan("", 0, 1)
+    hosts.Each(fn(at usize, host String) void capture(&plan) {
+        plan.AddHost(host)
+    })
+    const request = plan.Request(key) else reason {
+        return .Err(reason)
+    }
+    var out = jsontree.NewWriter()
+    out.StartMap()
+    put(&out, "csr", basex.Encode(request.DER(), .Base64URL))
+    out.End()
+    .Ok(finished(&out))
+}
+
+task finish(
+    $handle Handle,
+    $order Order,
+    $der octets.Octets
+) Result<Issued, Error> {
+    var now = order
+    if der.Equal(handle.line.signer.key) {
+        return .Err(invalid("the server needs a key of its own"))
+    }
+    if isReady(now.Status) {
+        const payload = requestWords(now.Hosts, der) else reason {
+            return .Err(.Invalid(reason = reason))
+        }
+        const place = text.Copy(now.finish)
+        const calling = spawn call(handle.line.Copy(), $place, $payload)
+        const called = $calling.wait()
+        const told = called else reason {
+            return .Err(reason)
+        }
+        discard told
+        const address = text.Copy(now.Address)
+        const start = time.MonotonicNow()
+        const waiting = spawn issued(handle.Clone(), $address, start)
+        const waited = $waiting.wait()
+        const done = waited else reason {
+            return .Err(reason)
+        }
+        now = done
+    }
+    if now.certificate == "" {
+        return .Err(invalid("the order was not checked yet"))
+    }
+    const place = text.Copy(now.certificate)
+    const fetching = spawn call(handle.line.Copy(), $place, $"")
+    const fetched = $fetching.wait()
+    const answer = fetched else reason {
+        return .Err(reason)
+    }
+    issuedIn(answer.words(), der)
+}
+
+// Waits until the certificate is made. An order is ready before that, so this
+// is not the same as `settled`.
+task issued(
+    $handle Handle,
+    $address String,
+    start time.MonotonicInstant
+) Result<Order, Error> {
+    var round u64 = 1
+    while true {
+        const place = text.Copy(address)
+        const waiting = spawn settled(handle.Clone(), $place, start)
+        const waited = $waiting.wait()
+        const now = waited else reason {
+            return .Err(reason)
+        }
+        if isValid(now.Status) return .Ok(now)
+        if isLate(start, handle.config.Patience) return .Err(.Late)
+        const resting = spawn rest(pause(0, round))
+        $resting.wait()
+        round += 1
+    }
+    .Err(.Late)
+}
+
+// Checks that a certificate is for the key.
+fn issuedIn(chain String, der octets.Octets) Result<Issued, Error> {
+    const list = x509.Parse(chain) else reason {
+        return .Err(damaged("the certificate is broken: " + reason))
+    }
+    const first = list.At(0, copyCertificate) else {
+        return .Err(damaged("there is no certificate"))
+    }
+    const key = pubkey.ReadPrivate(der) else reason {
+        return .Err(.Invalid(reason = reason))
+    }
+    const public = first.Key() else reason {
+        return .Err(damaged("the certificate is broken: " + reason))
+    }
+    if !public.Equal(key.Public()) {
+        return .Err(damaged("the certificate is for another key"))
+    }
+    .Ok(Issued {
+        Chain = text.Copy(chain)
+        From = first.From
+        Until = first.Until
+    })
+}
+
+fn copyCertificate(from x509.Certificate) x509.Certificate {
+    from.Copy()
+}
+
+task revoke($line line, $der octets.Octets) Result<void, Error> {
+    if line.places.revoke == "" {
+        return .Err(invalid("this authority takes nothing back"))
+    }
+    var out = jsontree.NewWriter()
+    out.StartMap()
+    put(&out, "certificate", basex.Encode(der, .Base64URL))
+    out.End()
+    const address = text.Copy(line.places.revoke)
+    const calling = spawn call($line, $address, $finished(&out))
+    const called = $calling.wait()
+    const told = called else reason {
+        return .Err(reason)
+    }
+    discard told
+    .Ok
+}
