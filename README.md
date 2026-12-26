@@ -46,7 +46,7 @@ task ordered($account pubkey.PrivateKey) Option<acme.Order> {
 }
 ```
 
-The package needs OpenSSL on Linux. Its tests run against a small authority of their own.
+The package needs OpenSSL 3.2 or later on Linux. Its tests run against a small authority of their own.
 
 ## License
 
